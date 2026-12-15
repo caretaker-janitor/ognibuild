@@ -369,15 +369,15 @@ impl<'a, 'b, 'c, 'd> DebianBuildFixer for PgBuildExtOutOfDateControlFixer<'a, 'b
 
 fn fix_missing_makefile_pl(
     error: &buildlog_consultant::problems::common::MissingPerlFile,
-    _phase: &Phase,
+    phase: &Phase,
     context: &DebianPackagingContext,
 ) -> Result<bool, Error> {
     if error.filename == "Makefile.PL"
         && !context.has_filename(Path::new("Makefile.PL"))
         && context.has_filename(Path::new("dist.ini"))
     {
-        // TODO(jelmer): add dist-zilla add-on to debhelper
-        unimplemented!()
+        // The dist-zilla debhelper add-on runs "dzil build" before dh_auto_configure.
+        return context.add_dependency(phase, &DebianDependency::simple("dh-sequence-dist-zilla"));
     }
     return Ok(false);
 }
