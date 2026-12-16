@@ -36,9 +36,15 @@ jobs:
       - name: Install breezy
         run: pip install breezy
       - name: Install breezy and brz-debian
-        run: pip install \
-            git+https://github.com/breezy-team/breezy-debian \
-            python_apt@git+https://salsa.debian.org/apt-team/python-apt
+        run: |
+          for i in 1 2 3 4; do
+            pip install \
+              git+https://github.com/breezy-team/breezy-debian \
+              python_apt@git+https://salsa.debian.org/apt-team/python-apt \
+              && break
+            [ $i -lt 4 ] || exit 1
+            sleep $((i * 30))
+          done
         if: matrix.os == 'ubuntu-latest'
       - name: Build
         run: cargo build --verbose
