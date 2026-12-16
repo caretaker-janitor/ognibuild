@@ -1087,4 +1087,23 @@ pub mod test_utils {
     pub fn get_test_session() -> Option<Box<dyn super::Session>> {
         Some(Box::new(super::plain::PlainSession::new()))
     }
+
+    /// Write an executable script for a test to run.
+    ///
+    /// A child process writes the file, so the test process never has it
+    /// open for writing. Otherwise another test thread that starts a
+    /// process at the same time leaves a copy of that file descriptor in
+    /// its child until the child calls exec, and running the script in
+    /// that window fails with `ExecutableFileBusy` (ETXTBSY).
+    pub fn write_test_script(path: &std::path::Path, contents: &str) {
+        let status = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("printf %s \"$2\" > \"$1\" && chmod 755 \"$1\"")
+            .arg("sh")
+            .arg(path)
+            .arg(contents)
+            .status()
+            .unwrap();
+        assert!(status.success(), "writing {} failed", path.display());
+    }
 }

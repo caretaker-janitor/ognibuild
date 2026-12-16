@@ -264,11 +264,12 @@ mod tests {
 
     #[test]
     fn test_run_detecting_problems_missing_interpreter() {
-        use std::os::unix::fs::PermissionsExt;
         let temp_dir = TempDir::new().unwrap();
         let script = temp_dir.path().join("script");
-        std::fs::write(&script, "#!/ognibuild-test-no-such-interpreter\n").unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::session::test_utils::write_test_script(
+            &script,
+            "#!/ognibuild-test-no-such-interpreter\n",
+        );
         let session = PlainSession::new();
 
         let result = run_detecting_problems(
