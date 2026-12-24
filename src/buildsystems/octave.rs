@@ -170,7 +170,7 @@ impl Octave {
     /// # Returns
     /// `true` if an Octave package exists at the path, `false` otherwise
     pub fn exists(path: &Path) -> bool {
-        if path.join("DESCRIPTION").exists() {
+        if !path.join("DESCRIPTION").exists() {
             return false;
         }
         // Urgh, isn't there a better way to see if this is an octave package?
@@ -307,5 +307,22 @@ impl BuildSystem for Octave {
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_exists() {
+        let td = tempfile::tempdir().unwrap();
+        std::fs::create_dir(td.path().join("inst")).unwrap();
+        std::fs::write(td.path().join("inst/hello.m"), b"").unwrap();
+        assert!(!Octave::exists(td.path()));
+        std::fs::write(td.path().join("DESCRIPTION"), b"Name: hello\n").unwrap();
+        assert!(Octave::exists(td.path()));
+        std::fs::remove_file(td.path().join("inst/hello.m")).unwrap();
+        assert!(!Octave::exists(td.path()));
     }
 }
