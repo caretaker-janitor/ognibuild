@@ -1,8 +1,6 @@
 use crate::dependency::{Dependency, DependencyFamily};
 use crate::session::Session;
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "debian")]
-use std::io::BufRead;
 
 /// Dependency on an Autoconf macro.
 ///
@@ -101,18 +99,19 @@ fn m4_macro_regex(r#macro: &str) -> String {
 #[cfg(feature = "debian")]
 /// Find a local M4 macro file that contains the definition of a given macro.
 ///
-/// Searches in `/usr/share/aclocal` for files containing the definition
-/// of the specified macro.
+/// Searches `aclocal_dir` (`/usr/share/aclocal` outside tests) for files
+/// containing the definition of the specified macro.
 ///
 /// # Arguments
+/// * `aclocal_dir` - Directory with the M4 files to search
 /// * `macro` - Name of the Autoconf macro to search for
 ///
 /// # Returns
 /// Path to the M4 file containing the macro definition, or None if not found
-fn find_local_m4_macro(r#macro: &str) -> Option<String> {
+fn find_local_m4_macro(aclocal_dir: &std::path::Path, r#macro: &str) -> Option<String> {
     // TODO(jelmer): Query some external service that can search all binary packages?
-    let p = regex::Regex::new(&m4_macro_regex(r#macro)).unwrap();
-    let entries = match std::fs::read_dir("/usr/share/aclocal") {
+    let p = regex::bytes::Regex::new(&m4_macro_regex(r#macro)).unwrap();
+    let entries = match std::fs::read_dir(aclocal_dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         r => r.unwrap(),
     };
@@ -121,12 +120,10 @@ fn find_local_m4_macro(r#macro: &str) -> Option<String> {
         if !entry.metadata().unwrap().is_file() {
             continue;
         }
-        let f = std::fs::File::open(entry.path()).unwrap();
-        let reader = std::io::BufReader::new(f);
-        for line in reader.lines() {
-            if p.find(line.unwrap().as_str()).is_some() {
-                return Some(entry.path().to_str().unwrap().to_string());
-            }
+        // M4 files are not always UTF-8, so match on bytes.
+        let content = std::fs::read(entry.path()).unwrap();
+        if content.split(|b| *b == b'\n').any(|line| p.is_match(line)) {
+            return Some(entry.path().to_str().unwrap().to_string());
         }
     }
     None
@@ -148,7 +145,8 @@ impl crate::dependencies::debian::IntoDebianDependency for AutoconfMacroDependen
         &self,
         apt: &crate::debian::apt::AptManager,
     ) -> std::option::Option<std::vec::Vec<crate::dependencies::debian::DebianDependency>> {
-        let path = find_local_m4_macro(&self.macro_name);
+        let path =
+            find_local_m4_macro(std::path::Path::new("/usr/share/aclocal"), &self.macro_name);
         if path.is_none() {
             log::info!("No local m4 file found defining {}", self.macro_name);
             return None;
@@ -187,6 +185,31 @@ mod tests {
     fn test_autoconf_macro_dependency_family() {
         let dependency = AutoconfMacroDependency::new("PKG_CHECK_MODULES");
         assert_eq!(dependency.family(), "autoconf-macro");
+    }
+
+    #[cfg(feature = "debian")]
+    #[test]
+    fn test_find_local_m4_macro() {
+        let td = tempfile::tempdir().unwrap();
+        std::fs::write(
+            td.path().join("gts.m4"),
+            b"# St\xe9phane\nAC_DEFUN([GTS_PATH],\n",
+        )
+        .unwrap();
+        std::fs::write(td.path().join("pkg.m4"), b"AC_DEFUN([PKG_CHECK_MODULES],\n").unwrap();
+        assert_eq!(
+            find_local_m4_macro(td.path(), "PKG_CHECK_MODULES"),
+            Some(td.path().join("pkg.m4").to_str().unwrap().to_string())
+        );
+        assert_eq!(
+            find_local_m4_macro(td.path(), "GTS_PATH"),
+            Some(td.path().join("gts.m4").to_str().unwrap().to_string())
+        );
+        assert_eq!(find_local_m4_macro(td.path(), "MISSING_MACRO"), None);
+        assert_eq!(
+            find_local_m4_macro(&td.path().join("missing"), "PKG_CHECK_MODULES"),
+            None
+        );
     }
 
     #[test]
