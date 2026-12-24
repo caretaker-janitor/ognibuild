@@ -62,10 +62,14 @@ async fn resolve_apt_requirement_dep_server(
             }
             Ok(vec![])
         }
-        StatusCode::OK => Ok(response.json::<Vec<DebianDependency>>().await.unwrap()),
-        _ => {
-            panic!("Unexpected response status: {}", response.status());
-        }
+        StatusCode::OK => response
+            .json::<Vec<DebianDependency>>()
+            .await
+            .map_err(|e| Error::Other(format!("Invalid answer from the dep server: {}", e))),
+        status => Err(Error::Other(format!(
+            "Unexpected response status from the dep server: {}",
+            status
+        ))),
     }
 }
 
@@ -203,5 +207,51 @@ impl<'a> Installer for DepServerAptInstaller<'a> {
             ),
             command: Some(cmd.iter().map(|s| s.to_string()).collect()),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Resolve a dependency with a dep server that gives one answer.
+    fn resolve_with(
+        status: u16,
+        headers: Vec<(&'static str, &'static str)>,
+        body: &'static str,
+    ) -> Result<usize, String> {
+        let status = axum::http::StatusCode::from_u16(status).unwrap();
+        let app = axum::Router::new().route(
+            "/resolve-apt",
+            axum::routing::post(move || async move {
+                (status, axum::response::AppendHeaders(headers), body)
+            }),
+        );
+        Runtime::new().unwrap().block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+            tokio::spawn(async move { axum::serve(listener, app).await });
+            let dep = crate::dependencies::BinaryDependency::new("foo");
+            resolve_apt_requirement_dep_server(&url, &dep)
+                .await
+                .map(|deps| deps.len())
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    #[test]
+    fn test_resolve_apt_requirement_dep_server() {
+        assert_eq!(resolve_with(200, vec![], "[]"), Ok(0));
+        assert_eq!(resolve_with(404, vec![], ""), Ok(0));
+        assert_eq!(
+            resolve_with(404, vec![("Reason", "family-unknown")], ""),
+            Err("Unknown dependency family".to_string())
+        );
+        assert!(resolve_with(500, vec![], "")
+            .unwrap_err()
+            .starts_with("Unexpected response status from the dep server: 500"));
+        assert!(resolve_with(200, vec![], "{}")
+            .unwrap_err()
+            .starts_with("Invalid answer from the dep server: "));
     }
 }
