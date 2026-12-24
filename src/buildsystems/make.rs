@@ -627,8 +627,13 @@ impl crate::buildsystem::BuildSystem for CMake {
         Ok(ret)
     }
 
-    fn test(&self, _session: &dyn Session, _installer: &dyn Installer) -> Result<(), Error> {
-        todo!("Run CMake tests with CTest")
+    fn test(&self, session: &dyn Session, installer: &dyn Installer) -> Result<(), Error> {
+        self.build(session, installer)?;
+        session
+            .command(vec!["ctest", "--test-dir", &self.builddir])
+            .cwd(&self.path)
+            .run_detecting_problems()?;
+        Ok(())
     }
 
     fn get_declared_outputs(
@@ -694,6 +699,29 @@ check:
         std::fs::write(td.path().join("configure.ac"), b"AC_INIT([x],[1])\n").unwrap();
         std::fs::write(td.path().join("Makefile.am"), b"").unwrap();
         assert_eq!(Make::new(td.path()).kind, Kind::Automake);
+    }
+
+    #[test]
+    fn test_cmake_test() {
+        let td = tempfile::tempdir().unwrap();
+        let session = crate::session::plain::PlainSession::new();
+        let cmake = CMake::new(td.path());
+        for (command, ok) in [("true", true), ("false", false)] {
+            std::fs::write(
+                td.path().join("CMakeLists.txt"),
+                format!(
+                    "cmake_minimum_required(VERSION 3.10)\nproject(foo NONE)\nenable_testing()\nadd_test(NAME t COMMAND ${{CMAKE_COMMAND}} -E {})\n",
+                    command
+                ),
+            )
+            .unwrap();
+            assert_eq!(
+                cmake
+                    .test(&session, &crate::installer::NullInstaller)
+                    .is_ok(),
+                ok
+            );
+        }
     }
 
     #[test]
