@@ -538,18 +538,16 @@ impl FileSearcher<'_> for RemoteContentsFileSearcher {
         path: &'a Path,
         case_insensitive: bool,
     ) -> Box<dyn Iterator<Item = String> + 'a> {
-        let path = if case_insensitive {
-            PathBuf::from(path.to_str().unwrap().to_lowercase())
-        } else {
-            path.to_owned()
-        };
-        return Box::new(self.search_files_ex(move |p| {
-            if case_insensitive {
-                p.to_str().unwrap().to_lowercase() == path.to_str().unwrap()
-            } else {
-                p == path
-            }
-        }));
+        if !case_insensitive {
+            return Box::new(
+                path.to_str()
+                    .and_then(|path| self.db.get(path))
+                    .into_iter()
+                    .flat_map(|rest| contents_packages(rest)),
+            );
+        }
+        let path = path.to_str().unwrap().to_lowercase();
+        Box::new(self.search_files_ex(move |p| p.to_str().unwrap().to_lowercase() == path))
     }
 
     /// Search for files by regular expression.
@@ -573,13 +571,7 @@ impl FileSearcher<'_> for RemoteContentsFileSearcher {
             .build()
             .unwrap();
 
-        return Box::new(self.search_files_ex(move |p| {
-            if case_insensitive {
-                re.is_match(&p.to_str().unwrap().to_lowercase())
-            } else {
-                re.is_match(p.to_str().unwrap())
-            }
-        }));
+        Box::new(self.search_files_ex(move |p| re.is_match(p.to_str().unwrap())))
     }
 }
 
@@ -909,6 +901,24 @@ mod tests {
         assert_eq!(
             searcher
                 .search_files(Path::new("/usr/bin/gpg"), false)
+                .collect::<Vec<String>>(),
+            vec!["gpg", "gpg-from-sq"]
+        );
+        assert_eq!(
+            searcher
+                .search_files(Path::new("/usr/bin/GPG"), false)
+                .count(),
+            0
+        );
+        assert_eq!(
+            searcher
+                .search_files(Path::new("/usr/bin/GPG"), true)
+                .collect::<Vec<String>>(),
+            vec!["gpg", "gpg-from-sq"]
+        );
+        assert_eq!(
+            searcher
+                .search_files_regex("/USR/bin/g.g", true)
                 .collect::<Vec<String>>(),
             vec!["gpg", "gpg-from-sq"]
         );
