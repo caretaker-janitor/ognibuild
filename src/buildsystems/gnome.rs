@@ -9,20 +9,9 @@ pub struct GnomeShellExtension {
 }
 
 #[derive(Debug, serde::Deserialize)]
-#[allow(dead_code)]
 struct Metadata {
-    name: String,
-    description: String,
-    uuid: String,
-    shell_version: String,
-    version: String,
-    url: String,
-    license: String,
-    authors: Vec<String>,
-    settings_schema: Option<String>,
-    gettext_domain: Option<String>,
-    extension: Option<String>,
-    _generated: Option<bool>,
+    #[serde(rename = "shell-version")]
+    shell_version: Option<Vec<String>>,
 }
 
 impl GnomeShellExtension {
@@ -124,17 +113,18 @@ impl BuildSystem for GnomeShellExtension {
         )>,
         crate::buildsystem::Error,
     > {
-        let f = std::fs::File::open(self.path.join("metadata.json")).unwrap();
+        let f = std::fs::File::open(self.path.join("metadata.json"))?;
 
-        let metadata: Metadata = serde_json::from_reader(f).unwrap();
+        let metadata: Metadata = serde_json::from_reader(f)
+            .map_err(|e| Error::Other(format!("Unable to parse metadata.json: {}", e)))?;
 
-        let deps: Vec<(DependencyCategory, Box<dyn crate::dependency::Dependency>)> = vec![(
-            DependencyCategory::Universal,
-            Box::new(VagueDependency::new(
-                "gnome-shell",
-                Some(&metadata.shell_version),
-            )),
-        )];
+        let mut deps: Vec<(DependencyCategory, Box<dyn crate::dependency::Dependency>)> = vec![];
+        if metadata.shell_version.is_some() {
+            deps.push((
+                DependencyCategory::Universal,
+                Box::new(VagueDependency::simple("gnome-shell")),
+            ));
+        }
 
         Ok(deps)
     }
@@ -149,5 +139,43 @@ impl BuildSystem for GnomeShellExtension {
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_declared_dependencies() {
+        let td = tempfile::tempdir().unwrap();
+        let session = crate::session::plain::PlainSession::new();
+        let ext = GnomeShellExtension::new(td.path().to_path_buf());
+
+        std::fs::write(
+            td.path().join("metadata.json"),
+            r#"{"uuid": "example@example.com", "name": "Example", "description": "An example",
+                "shell-version": ["45", "46"], "version": 1}"#,
+        )
+        .unwrap();
+        let deps = ext.get_declared_dependencies(&session, None).unwrap();
+        assert_eq!(deps.len(), 1);
+        assert_eq!(deps[0].0, DependencyCategory::Universal);
+        let dep = deps[0]
+            .1
+            .as_any()
+            .downcast_ref::<VagueDependency>()
+            .unwrap();
+        assert_eq!(dep.name, "gnome-shell");
+        assert_eq!(dep.minimum_version, None);
+
+        std::fs::write(td.path().join("metadata.json"), r#"{"name": "other"}"#).unwrap();
+        assert!(ext
+            .get_declared_dependencies(&session, None)
+            .unwrap()
+            .is_empty());
+
+        std::fs::write(td.path().join("metadata.json"), "{").unwrap();
+        assert!(ext.get_declared_dependencies(&session, None).is_err());
     }
 }
