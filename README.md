@@ -62,6 +62,15 @@ ogni cache-env stable
 
 The cached images are stored in `~/.cache/ognibuild/images/`.
 
+`ogni cache-env` always uses http://deb.debian.org/debian/. To build the image from another
+mirror, or with other `mmdebstrap` options, use the example script instead:
+
+```bash
+examples/cache-debian-image.sh sid http://ftp.de.debian.org/debian
+```
+
+The mirror stays in the image's apt sources, so `ogni cache-env --update` uses it too.
+
 To run tests without network access:
 
 1. First, cache an image and build everything (requires network):
