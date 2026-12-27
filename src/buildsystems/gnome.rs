@@ -1,4 +1,4 @@
-use crate::buildsystem::{BuildSystem, DependencyCategory, Error};
+use crate::buildsystem::{guaranteed_which, BuildSystem, DependencyCategory, Error};
 use crate::dependencies::vague::VagueDependency;
 use std::path::{Path, PathBuf};
 
@@ -72,12 +72,21 @@ impl BuildSystem for GnomeShellExtension {
 
     fn dist(
         &self,
-        _session: &dyn crate::session::Session,
-        _installer: &dyn crate::installer::Installer,
-        _target_directory: &std::path::Path,
-        _quiet: bool,
+        session: &dyn crate::session::Session,
+        installer: &dyn crate::installer::Installer,
+        target_directory: &std::path::Path,
+        quiet: bool,
     ) -> Result<std::ffi::OsString, crate::buildsystem::Error> {
-        todo!("Package the extension with gnome-extensions pack")
+        let gnome_extensions = guaranteed_which(session, installer, "gnome-extensions")?;
+        let mut dc =
+            crate::dist_catcher::DistCatcher::new(vec![session.external_path(Path::new("."))]);
+        dc.start();
+        session
+            .command(vec![gnome_extensions.to_str().unwrap(), "pack", "--force"])
+            .quiet(quiet)
+            .run_detecting_problems()?;
+        dc.find_files();
+        Ok(dc.copy_single(target_directory)?.unwrap())
     }
 
     fn test(

@@ -166,24 +166,65 @@ impl BuildSystem for Cargo {
         "cargo"
     }
 
-    /// Create a distribution package.
+    /// Create a distribution package with cargo package.
     ///
     /// # Arguments
-    /// * `_session` - Session to run commands in
+    /// * `session` - Session to run commands in
     /// * `_installer` - Installer to use for installing dependencies
-    /// * `_target_directory` - Directory to store the created distribution package
-    /// * `_quiet` - Whether to suppress output
+    /// * `target_directory` - Directory to store the created distribution package
+    /// * `quiet` - Whether to suppress output
+    ///
+    /// # Returns
+    /// The name of the tarball in `target_directory`
     ///
     /// # Panics
-    /// Panics until Ognibuild supports Cargo dist.
+    /// Panics for a workspace without a root package, until Ognibuild supports it.
     fn dist(
         &self,
-        _session: &dyn crate::session::Session,
+        session: &dyn crate::session::Session,
         _installer: &dyn crate::installer::Installer,
-        _target_directory: &std::path::Path,
-        _quiet: bool,
+        target_directory: &std::path::Path,
+        quiet: bool,
     ) -> Result<std::ffi::OsString, Error> {
-        todo!("Package Cargo sources")
+        if self.local_crate.package.is_none() {
+            todo!("Package the crates of a Cargo workspace");
+        }
+        let output = session.command(vec!["mktemp", "-d"]).check_output()?;
+        let cargo_target = String::from_utf8(output)
+            .map_err(|e| Error::Other(format!("mktemp -d printed a non-UTF-8 path: {}", e)))?;
+        let cargo_target = cargo_target.trim_end();
+        let result = (|| {
+            session
+                .command(vec![
+                    "cargo",
+                    "package",
+                    "--no-verify",
+                    "--allow-dirty",
+                    "--target-dir",
+                    cargo_target,
+                ])
+                .quiet(quiet)
+                .run_detecting_problems()?;
+            let package_dir = session.external_path(&Path::new(cargo_target).join("package"));
+            for entry in std::fs::read_dir(package_dir)? {
+                let path = entry?.path();
+                if path.extension() == Some("crate".as_ref()) {
+                    // A .crate file is a gzipped tarball.
+                    let mut name = path
+                        .file_stem()
+                        .expect("a .crate file has a stem")
+                        .to_owned();
+                    name.push(".tar.gz");
+                    std::fs::copy(&path, target_directory.join(&name))?;
+                    return Ok(name);
+                }
+            }
+            Err(Error::Other(
+                "cargo package created no .crate file".to_string(),
+            ))
+        })();
+        session.rmtree(Path::new(cargo_target))?;
+        result
     }
 
     /// Run tests using cargo test command.
@@ -406,6 +447,32 @@ mod tests {
         cargo
             .build(&session, &crate::installer::NullInstaller::new())
             .unwrap();
+    }
+
+    #[test]
+    fn test_dist() {
+        let td = tempfile::tempdir().unwrap();
+        std::fs::write(
+            td.path().join("Cargo.toml"),
+            "[package]\nname = \"foo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir(td.path().join("src")).unwrap();
+        std::fs::write(td.path().join("src/lib.rs"), "").unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let mut session = PlainSession::new();
+        session.chdir(td.path()).unwrap();
+        let cargo = Cargo::new(td.path().to_path_buf());
+        let name = cargo
+            .dist(
+                &session,
+                &crate::installer::NullInstaller::new(),
+                target.path(),
+                true,
+            )
+            .unwrap();
+        assert_eq!(name, "foo-0.1.0.tar.gz");
+        assert!(target.path().join(name).is_file());
     }
 
     #[test]

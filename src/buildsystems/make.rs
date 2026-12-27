@@ -537,12 +537,43 @@ impl crate::buildsystem::BuildSystem for CMake {
 
     fn dist(
         &self,
-        _session: &dyn crate::session::Session,
+        session: &dyn crate::session::Session,
         _installer: &dyn crate::installer::Installer,
-        _target_directory: &std::path::Path,
-        _quiet: bool,
+        target_directory: &std::path::Path,
+        quiet: bool,
     ) -> Result<std::ffi::OsString, crate::buildsystem::Error> {
-        todo!("Package CMake sources with CPack")
+        // CPack packs the whole source tree, so build outside it.
+        let output = session.command(vec!["mktemp", "-d"]).check_output()?;
+        let builddir = String::from_utf8(output)
+            .map_err(|e| Error::Other(format!("mktemp -d printed a non-UTF-8 path: {}", e)))?;
+        let builddir = builddir.trim_end();
+        let result = (|| {
+            session
+                .command(vec!["cmake", "-S", ".", "-B", builddir])
+                .cwd(&self.path)
+                .run_detecting_problems()?;
+            let external_builddir = session.external_path(Path::new(builddir));
+            if !external_builddir.join("CPackSourceConfig.cmake").exists() {
+                return Err(Error::Unimplemented);
+            }
+            let mut dc = crate::dist_catcher::DistCatcher::new(vec![external_builddir]);
+            dc.start();
+            session
+                .command(vec![
+                    "cpack",
+                    "--config",
+                    "CPackSourceConfig.cmake",
+                    "-G",
+                    "TGZ",
+                ])
+                .cwd(Path::new(builddir))
+                .quiet(quiet)
+                .run_detecting_problems()?;
+            dc.find_files();
+            Ok(dc.copy_single(target_directory)?.unwrap())
+        })();
+        session.rmtree(Path::new(builddir))?;
+        result
     }
 
     fn build(
@@ -719,6 +750,28 @@ check:
             (dep.name.as_str(), dep.minimum_version.as_deref()),
             ("CMake", Some("3.10"))
         );
+    }
+
+    #[test]
+    fn test_cmake_dist() {
+        let td = tempfile::tempdir().unwrap();
+        std::fs::write(
+            td.path().join("CMakeLists.txt"),
+            "cmake_minimum_required(VERSION 3.10)\nproject(foo VERSION 1.0 LANGUAGES NONE)\ninclude(CPack)\n",
+        )
+        .unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let mut session = crate::session::plain::PlainSession::new();
+        session.chdir(td.path()).unwrap();
+        let name = CMake::new(td.path())
+            .dist(
+                &session,
+                &crate::installer::NullInstaller,
+                target.path(),
+                true,
+            )
+            .unwrap();
+        assert_eq!(name, "foo-1.0-Source.tar.gz");
     }
 
     /// configure() is a no-op when a Makefile is already present, so it does not

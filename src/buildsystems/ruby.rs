@@ -82,7 +82,7 @@ impl BuildSystem for Gem {
         "gem"
     }
 
-    /// Create a distribution package from the gem file.
+    /// Create a distribution package from the gem file, building it from the gemspec if needed.
     ///
     /// # Arguments
     /// * `session` - Session to run commands in
@@ -99,23 +99,40 @@ impl BuildSystem for Gem {
         target_directory: &std::path::Path,
         quiet: bool,
     ) -> Result<std::ffi::OsString, Error> {
-        let mut gemfiles = Vec::new();
-        let mut has_gemspec = false;
-        for path in std::fs::read_dir(&self.path)?
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-        {
-            match path.extension().and_then(|extension| extension.to_str()) {
-                Some("gem") => gemfiles.push(path),
-                Some("gemspec") => has_gemspec = true,
-                _ => {}
+        let files_with_extension = |extension: &str| -> std::io::Result<Vec<PathBuf>> {
+            let mut paths = Vec::new();
+            for entry in std::fs::read_dir(&self.path)? {
+                let path = entry?.path();
+                if path.extension() == Some(extension.as_ref()) {
+                    paths.push(path);
+                }
             }
-        }
+            Ok(paths)
+        };
+        let mut gemfiles = files_with_extension("gem")?;
         if gemfiles.is_empty() {
-            if has_gemspec {
-                todo!("Build a .gem from the gemspec before creating the distribution tarball");
-            }
-            return Err(Error::Unimplemented);
+            let gemspecs = files_with_extension("gemspec")?;
+            let gemspec = match gemspecs.as_slice() {
+                [] => return Err(Error::Unimplemented),
+                [gemspec] => gemspec,
+                _ => {
+                    return Err(Error::Other(format!(
+                        "More than one gemspec: {:?}",
+                        gemspecs
+                    )))
+                }
+            };
+            session
+                .command(vec![
+                    guaranteed_which(session, installer, "gem")?
+                        .to_str()
+                        .unwrap(),
+                    "build",
+                    gemspec.file_name().unwrap().to_str().unwrap(),
+                ])
+                .quiet(quiet)
+                .run_detecting_problems()?;
+            gemfiles = files_with_extension("gem")?;
         }
         if gemfiles.len() > 1 {
             log::warn!("More than one gemfile. Trying the first?");
