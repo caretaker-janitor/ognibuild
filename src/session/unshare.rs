@@ -682,10 +682,11 @@ impl Session for UnshareSession {
         user: Option<&str>,
         env: Option<std::collections::HashMap<String, String>>,
     ) -> Result<Vec<u8>, super::Error> {
+        let command = argv[0];
         let output = self
             .host_command(argv, cwd, user)
             .stderr(std::process::Stdio::inherit())
-            .envs(env.unwrap_or_default())
+            .envs(env.iter().flatten())
             .output();
 
         match output {
@@ -693,7 +694,14 @@ impl Session for UnshareSession {
                 if output.status.success() {
                     Ok(output.stdout)
                 } else {
-                    Err(Error::CalledProcessError(output.status))
+                    Err(super::exit_error(
+                        self,
+                        command,
+                        cwd,
+                        user,
+                        env.as_ref(),
+                        output.status,
+                    ))
                 }
             }
             Err(e) => Err(Error::IoError(e)),
@@ -711,9 +719,10 @@ impl Session for UnshareSession {
         user: Option<&str>,
         env: Option<std::collections::HashMap<String, String>>,
     ) -> Result<(), crate::session::Error> {
+        let command = argv[0];
         let status = self
             .host_command(argv, cwd, user)
-            .envs(env.unwrap_or_default())
+            .envs(env.iter().flatten())
             .status();
 
         match status {
@@ -721,7 +730,14 @@ impl Session for UnshareSession {
                 if status.success() {
                     Ok(())
                 } else {
-                    Err(Error::CalledProcessError(status))
+                    Err(super::exit_error(
+                        self,
+                        command,
+                        cwd,
+                        user,
+                        env.as_ref(),
+                        status,
+                    ))
                 }
             }
             Err(e) => Err(Error::IoError(e)),
@@ -1179,6 +1195,34 @@ mod tests {
         session
             .check_call(vec!["true"], Some(std::path::Path::new("/")), None, None)
             .unwrap();
+    }
+
+    #[test]
+    fn test_missing_binary() {
+        let session = if let Some(session) = test_session() {
+            session
+        } else {
+            return;
+        };
+        let missing = "ognibuild-test-no-such-binary";
+        for err in [
+            session
+                .check_output(vec![missing], None, None, None)
+                .unwrap_err(),
+            session
+                .check_call(vec![missing], None, None, None)
+                .unwrap_err(),
+        ] {
+            assert!(
+                matches!(&err, Error::MissingBinary { command, .. } if command == missing),
+                "expected MissingBinary, got {:?}",
+                err
+            );
+        }
+        assert!(matches!(
+            session.check_call(vec!["false"], None, None, None),
+            Err(Error::CalledProcessError(_))
+        ));
     }
 
     #[test]

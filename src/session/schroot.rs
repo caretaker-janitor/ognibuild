@@ -246,6 +246,7 @@ impl Session for SchrootSession {
         user: Option<&str>,
         env: Option<std::collections::HashMap<String, String>>,
     ) -> Result<Vec<u8>, Error> {
+        let command = argv[0];
         let argv = self.run_argv(argv, cwd, user, env.as_ref());
 
         let output = std::process::Command::new(&argv[0])
@@ -258,7 +259,14 @@ impl Session for SchrootSession {
                 if output.status.success() {
                     Ok(output.stdout)
                 } else {
-                    Err(Error::CalledProcessError(output.status))
+                    Err(super::exit_error(
+                        self,
+                        command,
+                        cwd,
+                        user,
+                        env.as_ref(),
+                        output.status,
+                    ))
                 }
             }
             Err(e) => Err(Error::IoError(e)),
@@ -272,6 +280,7 @@ impl Session for SchrootSession {
         user: Option<&str>,
         env: Option<std::collections::HashMap<String, String>>,
     ) -> Result<(), Error> {
+        let command = argv[0];
         let argv = self.run_argv(argv, cwd, user, env.as_ref());
 
         let status = std::process::Command::new(&argv[0])
@@ -283,7 +292,14 @@ impl Session for SchrootSession {
                 if status.success() {
                     Ok(())
                 } else {
-                    Err(Error::CalledProcessError(status))
+                    Err(super::exit_error(
+                        self,
+                        command,
+                        cwd,
+                        user,
+                        env.as_ref(),
+                        status,
+                    ))
                 }
             }
             Err(e) => Err(Error::IoError(e)),

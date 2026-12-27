@@ -77,6 +77,39 @@ impl Error {
     }
 }
 
+/// The error for `command` exiting with `status` in `session`.
+///
+/// schroot and unshare sessions report a command they cannot find only as a
+/// failed exit status, so look the command up in the session to tell the two
+/// apart.
+pub(crate) fn exit_error(
+    session: &dyn Session,
+    command: &str,
+    cwd: Option<&std::path::Path>,
+    user: Option<&str>,
+    env: Option<&HashMap<String, String>>,
+    status: ExitStatus,
+) -> Error {
+    let found = session
+        .popen(
+            vec!["sh", "-c", "command -v \"$1\"", "sh", command],
+            cwd,
+            user,
+            Some(std::process::Stdio::null()),
+            None,
+            None,
+            env,
+        )
+        .and_then(|mut p| Ok(p.wait()?));
+    match found {
+        Ok(found) if !found.success() => Error::MissingBinary {
+            command: command.to_string(),
+            source: std::io::ErrorKind::NotFound.into(),
+        },
+        _ => Error::CalledProcessError(status),
+    }
+}
+
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
         Error::IoError(e)

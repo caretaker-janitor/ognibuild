@@ -543,12 +543,14 @@ impl Dependency for PkgConfigDependency {
                 self.module.clone()
             },
         ];
-        let result = session
+        let result = match session
             .command(cmd.iter().map(|s| s.as_str()).collect())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .run()?
-            .success();
+            .check_call()
+        {
+            Ok(()) => true,
+            Err(crate::session::Error::CalledProcessError(_)) => false,
+            Err(e) => return Err(e.into()),
+        };
         if !result {
             log::debug!("pkg-config module {} not found", self.module);
         } else {
