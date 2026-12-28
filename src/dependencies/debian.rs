@@ -169,7 +169,12 @@ impl DebianDependency {
 ///
 /// Returns `None` if the package is not installed.
 fn get_package_version(session: &dyn Session, package: &str) -> Option<debversion::Version> {
-    let argv = vec!["dpkg-query", "-W", "-f=${Version}\n", package];
+    let argv = vec![
+        "dpkg-query",
+        "-W",
+        "-f=${db:Status-Status} ${Version}\n",
+        package,
+    ];
     let output = session
         .command(argv)
         .stdout(std::process::Stdio::piped())
@@ -179,10 +184,12 @@ fn get_package_version(session: &dyn Session, package: &str) -> Option<debversio
     match output.status.code() {
         Some(0) => {
             let output = String::from_utf8(output.stdout).unwrap();
-            if output.trim().is_empty() {
-                return None;
-            }
-            Some(output.trim().parse().unwrap())
+            // dpkg also lists removed packages whose config files are left, and
+            // prints one line per architecture for a Multi-Arch: same package.
+            output
+                .lines()
+                .find_map(|line| line.strip_prefix("installed "))
+                .map(|version| version.parse().unwrap())
         }
         Some(1) => None,
         _ => panic!("Failed to run dpkg-query"),
@@ -544,6 +551,28 @@ mod tests {
         let mut versions = std::collections::HashMap::new();
         versions.insert("libssl-dev".to_string(), "1.2".parse().unwrap());
         assert!(!dep.satisfied_by(&versions));
+    }
+
+    #[test]
+    #[serial_test::serial(dpkg_admindir)]
+    fn test_get_package_version() {
+        let admindir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            admindir.path().join("status"),
+            "Package: libfoo1\nStatus: install ok installed\nArchitecture: amd64\nMulti-Arch: same\nVersion: 1.0-1\n\n\
+             Package: libfoo1\nStatus: install ok installed\nArchitecture: i386\nMulti-Arch: same\nVersion: 1.0-1\n\n\
+             Package: removed\nStatus: deinstall ok config-files\nArchitecture: amd64\nVersion: 2.0-1\n",
+        )
+        .unwrap();
+        let session = crate::session::plain::PlainSession::new();
+        std::env::set_var("DPKG_ADMINDIR", admindir.path());
+        let libfoo = get_package_version(&session, "libfoo1");
+        let removed = get_package_version(&session, "removed");
+        let missing = get_package_version(&session, "missing");
+        std::env::remove_var("DPKG_ADMINDIR");
+        assert_eq!(libfoo, Some("1.0-1".parse().unwrap()));
+        assert_eq!(removed, None);
+        assert_eq!(missing, None);
     }
 
     #[test]
