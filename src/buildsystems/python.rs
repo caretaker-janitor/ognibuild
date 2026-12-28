@@ -17,7 +17,7 @@ use pyo3::exceptions::{PyFileNotFoundError, PyImportError, PyModuleNotFoundError
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use serde::Deserialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Seek;
 use std::path::{Path, PathBuf};
 use toml;
@@ -63,6 +63,248 @@ fn load_toml(path: &Path) -> Result<pyproject_toml::PyProjectToml, PyErr> {
             path.display(),
             e
         ))),
+    }
+}
+
+/// The `[tool.poetry]` tables that declare dependencies, which
+/// `pyproject_toml` does not read.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct Poetry {
+    #[serde(default)]
+    dependencies: BTreeMap<String, PoetryDependency>,
+    #[serde(default)]
+    dev_dependencies: BTreeMap<String, PoetryDependency>,
+    #[serde(default)]
+    group: BTreeMap<String, PoetryGroup>,
+    #[serde(default)]
+    extras: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PoetryGroup {
+    #[serde(default)]
+    dependencies: BTreeMap<String, PoetryDependency>,
+}
+
+/// A Poetry dependency: a version constraint, a table, or a list of
+/// tables with different markers.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum PoetryDependency {
+    Constraint(String),
+    Table(PoetryDependencyTable),
+    Tables(Vec<PoetryDependencyTable>),
+}
+
+#[derive(Debug, Deserialize)]
+struct PoetryDependencyTable {
+    version: Option<String>,
+    #[serde(default)]
+    extras: Vec<String>,
+    markers: Option<String>,
+    #[serde(default)]
+    optional: bool,
+    // A dependency from a path, Git or a URL is not on an index.
+    path: Option<String>,
+    git: Option<String>,
+    url: Option<String>,
+}
+
+fn load_poetry(path: &Path) -> Option<Poetry> {
+    #[derive(Deserialize)]
+    struct PyProject {
+        tool: Option<Tool>,
+    }
+    #[derive(Deserialize)]
+    struct Tool {
+        poetry: Option<Poetry>,
+    }
+    let text = std::fs::read_to_string(path.join("pyproject.toml")).ok()?;
+    match toml::from_str::<PyProject>(&text) {
+        Ok(pyproject) => pyproject.tool?.poetry,
+        Err(e) => {
+            log::warn!("Cannot read [tool.poetry] in pyproject.toml: {}", e);
+            None
+        }
+    }
+}
+
+/// Convert a Poetry version constraint to PEP 440 specifiers, or `None` if
+/// PEP 440 cannot express it (`||`).
+fn poetry_constraint_to_pep440(constraint: &str) -> Option<String> {
+    if constraint.contains('|') {
+        return None;
+    }
+    // Constraints are separated by commas or spaces, and an operator may be
+    // followed by a space.
+    let constraint = lazy_regex::regex_replace_all!(r"([\^~=<>!])\s+", constraint, "$1");
+    let mut specifiers = vec![];
+    for part in constraint.split(|c: char| c == ',' || c.is_whitespace()) {
+        if part.is_empty() || part == "*" {
+            continue;
+        }
+        if let Some(version) = part.strip_prefix('^') {
+            specifiers.push(format!(
+                ">={},<{}",
+                version,
+                poetry_upper_bound(version, true)?
+            ));
+        } else if let Some(version) = part.strip_prefix('~').filter(|v| !v.starts_with('=')) {
+            specifiers.push(format!(
+                ">={},<{}",
+                version,
+                poetry_upper_bound(version, false)?
+            ));
+        } else if part.starts_with(['<', '>', '!', '~']) || part.starts_with("==") {
+            specifiers.push(part.to_string());
+        } else {
+            // A bare version, or Poetry's `=1.2`.
+            specifiers.push(format!("=={}", part.trim_start_matches('=')));
+        }
+    }
+    Some(specifiers.join(","))
+}
+
+/// The exclusive upper bound of a Poetry caret (`^`) or tilde (`~`)
+/// constraint, from the release part of its version.
+fn poetry_upper_bound(version: &str, caret: bool) -> Option<String> {
+    let version = version.parse::<pep508_rs::pep440_rs::Version>().ok()?;
+    let release = version.release();
+    let bump = match (caret, release) {
+        (_, [_]) => 0,
+        (false, _) => 1,
+        (true, [0, 0, _, ..]) => 2,
+        (true, [0, ..]) => 1,
+        (true, _) => 0,
+    };
+    let mut upper = release[..=bump].to_vec();
+    upper[bump] += 1;
+    Some(
+        upper
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join("."),
+    )
+}
+
+impl Poetry {
+    fn dependency_requirement(
+        name: &str,
+        dependency: &PoetryDependency,
+    ) -> Option<(bool, PythonPackageDependency)> {
+        let (table, version, markers) = match dependency {
+            PoetryDependency::Constraint(version) => {
+                return Some((false, Self::requirement(name, Some(version), &[], None)))
+            }
+            PoetryDependency::Table(table) => {
+                (table, table.version.as_deref(), table.markers.as_deref())
+            }
+            // Alternatives for different Python versions or platforms, whose
+            // union PEP 508 cannot express, as with `||`.
+            PoetryDependency::Tables(tables) => (tables.first()?, None, None),
+        };
+        if table.path.is_some() || table.git.is_some() || table.url.is_some() {
+            return None;
+        }
+        Some((
+            table.optional,
+            Self::requirement(name, version, &table.extras, markers),
+        ))
+    }
+
+    fn requirement(
+        name: &str,
+        version: Option<&str>,
+        extras: &[String],
+        markers: Option<&str>,
+    ) -> PythonPackageDependency {
+        let mut requirement = name.to_string();
+        if !extras.is_empty() {
+            requirement.push_str(&format!("[{}]", extras.join(",")));
+        }
+        if let Some(version) = version {
+            match poetry_constraint_to_pep440(version) {
+                Some(specifiers) => requirement.push_str(&specifiers),
+                None => log::warn!(
+                    "Cannot convert Poetry constraint {:?} for {}",
+                    version,
+                    name
+                ),
+            }
+        }
+        if let Some(markers) = markers {
+            requirement.push_str(&format!("; {}", markers));
+        }
+        PythonPackageDependency::try_from(requirement.as_str()).unwrap_or_else(|e| {
+            log::warn!("Cannot parse Poetry dependency {:?}: {}", requirement, e);
+            PythonPackageDependency::simple(name)
+        })
+    }
+
+    /// The dependencies declared in `[tool.poetry]`. Its `dependencies` and
+    /// `python` are only read when `[project]` does not declare them, as
+    /// Poetry 2 does.
+    fn declared_dependencies(
+        &self,
+        project: Option<&pyproject_toml::Project>,
+    ) -> Vec<(DependencyCategory, Box<dyn Dependency>)> {
+        let mut ret: Vec<(DependencyCategory, Box<dyn Dependency>)> = vec![];
+        if project.and_then(|p| p.dependencies.as_ref()).is_none() {
+            for (name, dependency) in &self.dependencies {
+                if name == "python" {
+                    continue;
+                }
+                let Some((optional, requirement)) = Self::dependency_requirement(name, dependency)
+                else {
+                    continue;
+                };
+                if !optional {
+                    ret.push((DependencyCategory::Universal, Box::new(requirement)));
+                    continue;
+                }
+                for (extra, packages) in &self.extras {
+                    if packages.contains(name) {
+                        ret.push((
+                            DependencyCategory::RuntimeExtra(extra.clone()),
+                            Box::new(requirement.clone()),
+                        ));
+                    }
+                }
+            }
+        }
+        if project.and_then(|p| p.requires_python.as_ref()).is_none() {
+            if let Some(PoetryDependency::Constraint(python)) = self.dependencies.get("python") {
+                if let Some(specifiers) = poetry_constraint_to_pep440(python)
+                    .and_then(|s| s.parse::<pep508_rs::pep440_rs::VersionSpecifiers>().ok())
+                {
+                    ret.push((
+                        DependencyCategory::Universal,
+                        Box::new(PythonDependency::from(&specifiers)),
+                    ));
+                }
+            }
+        }
+        let groups = self
+            .group
+            .iter()
+            .map(|(name, group)| (name.as_str(), &group.dependencies))
+            .chain(std::iter::once(("dev", &self.dev_dependencies)));
+        for (group, dependencies) in groups {
+            // Group names have no defined meaning, as for PEP 735 groups.
+            let category = if group == "test" || group == "tests" {
+                DependencyCategory::Test
+            } else {
+                DependencyCategory::Dev
+            };
+            for (name, dependency) in dependencies {
+                if let Some((_, requirement)) = Self::dependency_requirement(name, dependency) {
+                    ret.push((category.clone(), Box::new(requirement)));
+                }
+            }
+        }
+        ret
     }
 }
 
@@ -377,6 +619,7 @@ pub struct SetupPy {
     has_setup_py: bool,
     config: Option<SetupCfg>,
     pyproject: Option<pyproject_toml::PyProjectToml>,
+    poetry: Option<Poetry>,
     #[allow(dead_code)]
     buildsystem: Option<String>,
 }
@@ -426,6 +669,7 @@ impl SetupPy {
                 path: path.to_owned(),
                 config,
                 pyproject,
+                poetry: load_poetry(path),
                 buildsystem,
             }
         })
@@ -980,6 +1224,11 @@ impl BuildSystem for SetupPy {
             }
         }
 
+        if let Some(poetry) = self.poetry.as_ref() {
+            let project = self.pyproject.as_ref().and_then(|p| p.project.as_ref());
+            ret.extend(poetry.declared_dependencies(project));
+        }
+
         Ok(ret)
     }
 
@@ -1084,6 +1333,164 @@ mod tests {
     fn setuptools_available() -> bool {
         pyo3::Python::initialize();
         Python::attach(|py| py.import("setuptools").is_ok())
+    }
+
+    #[test]
+    fn test_poetry_constraint_to_pep440() {
+        let convert = |c| poetry_constraint_to_pep440(c);
+        assert_eq!(convert("^2.31").as_deref(), Some(">=2.31,<3"));
+        assert_eq!(convert("^1.2.3").as_deref(), Some(">=1.2.3,<2"));
+        assert_eq!(convert("^0.3").as_deref(), Some(">=0.3,<0.4"));
+        assert_eq!(convert("^0.0.3").as_deref(), Some(">=0.0.3,<0.0.4"));
+        assert_eq!(convert("^0").as_deref(), Some(">=0,<1"));
+        assert_eq!(convert("^0.0.0.1").as_deref(), Some(">=0.0.0.1,<0.0.1"));
+        assert_eq!(convert("^1.0a1").as_deref(), Some(">=1.0a1,<2"));
+        assert_eq!(convert("~1.2.3").as_deref(), Some(">=1.2.3,<1.3"));
+        assert_eq!(convert("~1").as_deref(), Some(">=1,<2"));
+        assert_eq!(convert("~=1.2").as_deref(), Some("~=1.2"));
+        assert_eq!(convert(">= 1.2, < 1.5").as_deref(), Some(">=1.2,<1.5"));
+        assert_eq!(convert(">=1.2 <1.5").as_deref(), Some(">=1.2,<1.5"));
+        assert_eq!(convert("1.2.*").as_deref(), Some("==1.2.*"));
+        assert_eq!(convert("=1.2").as_deref(), Some("==1.2"));
+        assert_eq!(convert("*").as_deref(), Some(""));
+        assert_eq!(convert("^1.2 || ^2.0"), None);
+    }
+
+    #[test]
+    fn test_poetry_dependencies() {
+        pyo3::Python::initialize();
+
+        let temp_dir = tempdir().unwrap();
+        let path = temp_dir.path();
+        fs::write(
+            path.join("pyproject.toml"),
+            r#"
+[tool.poetry]
+name = "demo"
+version = "1.0"
+
+[tool.poetry.dependencies]
+python = "^3.9"
+requests = "^2.31"
+uvicorn = { version = "~0.30", extras = ["standard"] }
+pywin32 = { version = "*", markers = "sys_platform == 'win32'" }
+demo-plugin = { path = "../demo-plugin", develop = true }
+redis = { version = "^5.0", optional = true }
+numpy = [
+    { version = "<1.25", python = "<3.9" },
+    { version = "^1.26", python = ">=3.9" },
+]
+
+[tool.poetry.extras]
+cache = ["redis"]
+
+[tool.poetry.dev-dependencies]
+black = "*"
+
+[tool.poetry.group.test.dependencies]
+pytest = "^8.0"
+
+[tool.poetry.group.docs.dependencies]
+sphinx = ">=7"
+
+[build-system]
+requires = ["poetry-core>=1.0.0"]
+build-backend = "poetry.core.masonry.api"
+"#,
+        )
+        .unwrap();
+
+        let setup_py = SetupPy::new(path);
+        let session = crate::session::plain::PlainSession::new();
+        let deps = setup_py.get_declared_dependencies(&session, None).unwrap();
+
+        let requirements = |cat: &DependencyCategory| {
+            let mut found: Vec<String> = deps
+                .iter()
+                .filter(|(c, _)| c == cat)
+                .filter_map(|(_, d)| {
+                    d.as_any()
+                        .downcast_ref::<PythonPackageDependency>()
+                        .map(|p| {
+                            pep508_rs::Requirement::try_from(p.clone())
+                                .unwrap()
+                                .to_string()
+                        })
+                })
+                .collect();
+            found.sort();
+            found
+        };
+        assert_eq!(
+            requirements(&DependencyCategory::Universal),
+            vec![
+                "numpy",
+                "pywin32 ; sys_platform == 'win32'",
+                "requests>=2.31,<3",
+                "uvicorn[standard]>=0.30,<0.31",
+            ]
+        );
+        assert_eq!(
+            requirements(&DependencyCategory::RuntimeExtra("cache".to_string())),
+            vec!["redis>=5.0,<6"]
+        );
+        assert_eq!(
+            requirements(&DependencyCategory::Test),
+            vec!["pytest>=8.0,<9"]
+        );
+        assert_eq!(
+            requirements(&DependencyCategory::Dev),
+            vec!["black", "sphinx>=7"]
+        );
+        let python: Vec<_> = deps
+            .iter()
+            .filter_map(|(_, d)| d.as_any().downcast_ref::<PythonDependency>())
+            .collect();
+        assert_eq!(python.len(), 1);
+        assert_eq!(python[0].min_version.as_deref(), Some("3.9"));
+    }
+
+    #[test]
+    fn test_poetry_dependencies_with_project_table() {
+        pyo3::Python::initialize();
+
+        let temp_dir = tempdir().unwrap();
+        let path = temp_dir.path();
+        fs::write(
+            path.join("pyproject.toml"),
+            r#"
+[project]
+name = "demo"
+version = "1.0"
+dependencies = ["requests>=2.31"]
+
+[tool.poetry.dependencies]
+requests = { source = "internal" }
+
+[tool.poetry.group.test.dependencies]
+pytest = "^8.0"
+"#,
+        )
+        .unwrap();
+
+        let setup_py = SetupPy::new(path);
+        let session = crate::session::plain::PlainSession::new();
+        let deps = setup_py.get_declared_dependencies(&session, None).unwrap();
+        let packages: Vec<(DependencyCategory, String)> = deps
+            .iter()
+            .filter_map(|(c, d)| {
+                d.as_any()
+                    .downcast_ref::<PythonPackageDependency>()
+                    .map(|p| (c.clone(), p.package()))
+            })
+            .collect();
+        assert_eq!(
+            packages,
+            vec![
+                (DependencyCategory::Universal, "requests".to_string()),
+                (DependencyCategory::Test, "pytest".to_string()),
+            ]
+        );
     }
 
     #[test]
