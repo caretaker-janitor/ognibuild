@@ -375,6 +375,15 @@ impl PythonModuleDependency {
 
 impl crate::buildlog::ToDependency for buildlog_consultant::problems::common::MissingPythonModule {
     fn to_dependency(&self) -> Option<Box<dyn Dependency>> {
+        // Python 3.12 dropped distutils from the standard library, setuptools provides it.
+        // ez_setup is setuptools' old bootstrap script, imported only to get setuptools.
+        if self.python_version != Some(2)
+            && (self.module == "distutils"
+                || self.module.starts_with("distutils.")
+                || self.module == "ez_setup")
+        {
+            return Some(Box::new(PythonPackageDependency::simple("setuptools")));
+        }
         Some(Box::new(PythonModuleDependency::new(
             &self.module,
             self.minimum_version.as_deref(),
@@ -1487,6 +1496,46 @@ impl crate::dependencies::debian::IntoDebianDependency for PythonDependency {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn missing_module_dependency(
+        module: &str,
+        python_version: Option<i32>,
+    ) -> Box<dyn crate::dependency::Dependency> {
+        use crate::buildlog::ToDependency;
+        buildlog_consultant::problems::common::MissingPythonModule {
+            module: module.to_string(),
+            python_version,
+            minimum_version: None,
+        }
+        .to_dependency()
+        .unwrap()
+    }
+
+    #[test]
+    fn test_missing_python_module_to_dependency() {
+        for module in ["distutils", "distutils.core", "ez_setup"] {
+            for python_version in [Some(3), None] {
+                let dep = missing_module_dependency(module, python_version);
+                let dep = dep
+                    .as_any()
+                    .downcast_ref::<PythonPackageDependency>()
+                    .unwrap();
+                assert_eq!(dep.package(), "setuptools");
+            }
+        }
+        for (module, python_version) in [
+            ("distutils", Some(2)),
+            ("distutils_extra", Some(3)),
+            ("dulwich.client", Some(3)),
+        ] {
+            let dep = missing_module_dependency(module, python_version);
+            let dep = dep
+                .as_any()
+                .downcast_ref::<PythonModuleDependency>()
+                .unwrap();
+            assert_eq!(dep.module, module);
+        }
+    }
 
     /// A directory holding the metadata of an installed `demo` 1.5.
     fn site_with_demo() -> tempfile::TempDir {
