@@ -141,7 +141,8 @@ fn compression_flag(path: &Path) -> Result<Option<&str>, crate::session::Error> 
 /// not just a writable directory. This has to happen before entering the root,
 /// since the host's devices are unreachable by path afterwards, so the binds are
 /// done here and a nested `unshare --root` then enters the root to run the
-/// command.
+/// command. That nested unshare also mounts `/proc`, since the one the outer
+/// unshare mounts is outside the root.
 ///
 /// $1 is the root, $2 the working directory, and the rest the command. They are
 /// passed as arguments rather than interpolated so a command containing spaces
@@ -158,7 +159,7 @@ for node in null zero full random urandom tty; do
 done
 mkdir -p "$root/dev/shm"
 mount --rbind /dev/shm "$root/dev/shm"
-exec unshare --root="$root" --wd="$wd" -- "$@"
+exec unshare --root="$root" --wd="$wd" --mount-proc -- "$@"
 "#;
 
 /// Get the path to a cached Debian tarball if it exists
@@ -1027,6 +1028,19 @@ mod tests {
             return;
         };
         session.chdir(std::path::Path::new("/")).unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs an unshare session with a Debian image"]
+    fn test_proc_mounted() {
+        let session = test_session().expect("no unshare test session");
+        let output = session
+            .check_output(vec!["readlink", "/proc/self/exe"], None, None, None)
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(output).unwrap().trim_end(),
+            "/usr/bin/readlink"
+        );
     }
 
     #[test]
