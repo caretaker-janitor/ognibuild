@@ -125,6 +125,59 @@ impl TieBreaker for BuildDependencyTieBreaker {
     }
 }
 
+/// Tie-breaker that prefers the development package of the default Python.
+///
+/// Every Python version has its own development package with headers such as
+/// `Python.h`. The default version is the one the `python3` package depends on
+/// in the APT cache, so python3 does not have to be installed.
+pub struct PythonDevTieBreaker {
+    rootdir: std::path::PathBuf,
+    package: std::cell::OnceCell<Option<String>>,
+}
+
+impl PythonDevTieBreaker {
+    /// Create a PythonDevTieBreaker that reads the APT cache of a session.
+    pub fn from_session(session: &dyn Session) -> Self {
+        Self {
+            rootdir: session.location(),
+            package: std::cell::OnceCell::new(),
+        }
+    }
+}
+
+impl TieBreaker for PythonDevTieBreaker {
+    fn break_tie<'a>(&self, reqs: &[&'a DebianDependency]) -> Option<&'a DebianDependency> {
+        let package = self
+            .package
+            .get_or_init(|| {
+                let apt = match LocalApt::new(Some(&self.rootdir)) {
+                    Ok(apt) => apt,
+                    Err(e) => {
+                        log::warn!("Unable to read the APT cache for python3: {}", e);
+                        return None;
+                    }
+                };
+                let python3 = apt.iter_binary_by_name("python3").next()?;
+                python3.depends()?.entries().find_map(|entry| {
+                    entry.relations().find_map(|relation| {
+                        let version = relation.try_name()?.strip_prefix("python3.")?.to_owned();
+                        Some(format!("libpython3.{}-dev", version))
+                    })
+                })
+            })
+            .as_deref()?;
+        let winner = reqs
+            .iter()
+            .find(|req| req.package_names().contains(package))?;
+        log::info!(
+            "Breaking tie between [{:?}] to {:?} based on the default Python version",
+            reqs.iter().map(|r| r.relation_string()).collect::<Vec<_>>(),
+            winner.relation_string(),
+        );
+        Some(*winner)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,5 +244,31 @@ mod tests {
 
         tie_breaker.counts.replace(Some(HashMap::new()));
         assert_eq!(tie_breaker.break_tie(&[&rustup, &cargo]), None);
+    }
+
+    #[test]
+    fn test_python_dev_tie_breaker() {
+        let deps = [
+            "pypy3-dev",
+            "libpython3.14-dbg",
+            "libpython3.15-dev",
+            "libpython3.14-dev",
+        ]
+        .map(DebianDependency::simple);
+        let tie_breaker = PythonDevTieBreaker {
+            rootdir: "/".into(),
+            package: Some("libpython3.14-dev".to_string()).into(),
+        };
+        assert_eq!(
+            tie_breaker.break_tie(&[&deps[0], &deps[1], &deps[2], &deps[3]]),
+            Some(&deps[3])
+        );
+        assert_eq!(tie_breaker.break_tie(&[&deps[0], &deps[1]]), None);
+
+        let tie_breaker = PythonDevTieBreaker {
+            rootdir: "/".into(),
+            package: None.into(),
+        };
+        assert_eq!(tie_breaker.break_tie(&[&deps[0], &deps[3]]), None);
     }
 }

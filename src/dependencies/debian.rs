@@ -244,8 +244,9 @@ pub trait TieBreaker {
 
 /// Default tie breakers for Debian dependencies.
 pub fn default_tie_breakers(session: &dyn Session) -> Vec<Box<dyn TieBreaker>> {
-    let mut tie_breakers: Vec<Box<dyn TieBreaker>> = Vec::new();
-    use crate::debian::build_deps::BuildDependencyTieBreaker;
+    use crate::debian::build_deps::{BuildDependencyTieBreaker, PythonDevTieBreaker};
+    let mut tie_breakers: Vec<Box<dyn TieBreaker>> =
+        vec![Box::new(PythonDevTieBreaker::from_session(session))];
     match BuildDependencyTieBreaker::try_from_session(session) {
         Ok(tie_breaker) => {
             tie_breakers.push(Box::new(tie_breaker));
